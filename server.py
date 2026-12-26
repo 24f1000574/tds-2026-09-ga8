@@ -295,20 +295,18 @@ def choose_best_guess(candidates: List[tuple[int, ...]]) -> tuple[int, ...]:
     if len(candidates) <= 2:
         return candidates[0]
 
-    cand_set = set(candidates)
-    pool = ALL_CODES if len(candidates) <= 400 else candidates
+    pool = candidates[:60] if len(candidates) > 60 else candidates
 
     best_guess = candidates[0]
-    best_key = (len(candidates) + 1, 1)
+    best_worst = len(candidates) + 1
 
     for g in pool:
         buckets = Counter(score_guess(c, g) for c in candidates)
         worst = max(buckets.values())
-        key = (worst, 0 if g in cand_set else 1)
-        if key < best_key:
-            best_key = key
+        if worst < best_worst:
+            best_worst = worst
             best_guess = g
-            if worst == 1 and g in cand_set:
+            if worst == 1:
                 break
     return best_guess
 
