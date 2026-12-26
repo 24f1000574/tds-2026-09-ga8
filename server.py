@@ -1,15 +1,22 @@
+import gzip
 import hashlib
 import hmac
+import io
 import itertools
+import json
 import math
 import os
+import re
 import sqlite3
+import threading
+import urllib.request
 from collections import Counter
 from contextlib import contextmanager
 from typing import Any, Dict, List
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="TDS GA8 Services")
@@ -350,3 +357,115 @@ def q8_guess(req: GuessRequest):
 @app.get("/q8/attest")
 def q8_attest(nonce: str = Query(...)):
     return {"proof": hmac_proof(Q8_KEY, nonce)}
+
+
+# ==================== Q9: Skill Quest (TDS Video Search) ====================
+
+Q9_DB_PATH = os.environ.get("Q9_DB_PATH", "q9_fts.db")
+Q9_CHUNKS_GZ = os.environ.get("Q9_CHUNKS_GZ", "q9_chunks.jsonl.gz")
+_q9_lock = threading.Lock()
+_q9_ready = False
+
+
+def ensure_q9_index() -> None:
+    global _q9_ready
+    if _q9_ready:
+        return
+    with _q9_lock:
+        if _q9_ready:
+            return
+        if not os.path.exists(Q9_DB_PATH):
+            gz_stream = None
+            if os.path.exists(Q9_CHUNKS_GZ):
+                gz_stream = gzip.open(Q9_CHUNKS_GZ, "rt", encoding="utf-8")
+            else:
+                req = urllib.request.Request(
+                    "https://files.catbox.moe/imr4fs.gz",
+                    headers={"User-Agent": "Mozilla/5.0"},
+                )
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    gz_bytes = resp.read()
+                gz_stream = gzip.open(io.BytesIO(gz_bytes), "rt", encoding="utf-8")
+            if gz_stream is not None:
+                conn = sqlite3.connect(Q9_DB_PATH)
+                conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(vid UNINDEXED, start_t UNINDEXED, title, text, tokenize='porter unicode61')"
+                )
+                batch = []
+                with gz_stream as f:
+                    for line in f:
+                        batch.append(tuple(json.loads(line)))
+                        if len(batch) >= 5000:
+                            conn.executemany(
+                                "INSERT INTO chunks (vid, start_t, title, text) VALUES (?, ?, ?, ?)",
+                                batch,
+                            )
+                            batch.clear()
+                    if batch:
+                        conn.executemany(
+                            "INSERT INTO chunks (vid, start_t, title, text) VALUES (?, ?, ?, ?)",
+                            batch,
+                        )
+                conn.commit()
+                conn.close()
+        _q9_ready = True
+
+
+SKILL_MD = """# TDS Video Timestamp Finder
+
+Find the exact YouTube video and timestamp in the TDS course lectures that answers the student's question.
+
+## Instructions
+1. Pick 3 to 6 specific keywords from the question (for example: `deploy google cloud app` or `duckdb parquet`).
+2. Run this curl command in bash:
+   ```bash
+   curl -sG "https://tds-ga8-services-7y4y.onrender.com/q9/search" --data-urlencode "q=YOUR KEYWORDS"
+   ```
+3. If no results are returned, run one more search with 2 to 3 broader keywords.
+4. Output ONLY valid JSON (no markdown code fences, no explanation) with the exact question and up to 5 best matching `url` strings from the results:
+   {"question": "EXACT_QUESTION_HERE", "links": ["https://www.youtube.com/watch?v=...&t=...s"]}
+"""
+
+
+@app.get("/q9/skill.md", response_class=PlainTextResponse)
+def q9_skill():
+    return SKILL_MD
+
+
+@app.get("/q9/search")
+def q9_search(q: str = Query(..., min_length=1), limit: int = Query(5, ge=1, le=10)):
+    ensure_q9_index()
+    if not os.path.exists(Q9_DB_PATH):
+        return {"results": []}
+    tokens = re.findall(r"[A-Za-z0-9]+", q)
+    if not tokens:
+        return {"results": []}
+
+    conn = sqlite3.connect(Q9_DB_PATH)
+    seen = set()
+    results = []
+
+    def run_fts(expr: str) -> None:
+        rows = conn.execute(
+            "SELECT vid, start_t, title, substr(text, 1, 220) FROM chunks WHERE chunks MATCH ? ORDER BY bm25(chunks, 2.0, 1.0) LIMIT 40",
+            (expr,),
+        ).fetchall()
+        for vid, st, title, snip in rows:
+            if vid in seen:
+                continue
+            seen.add(vid)
+            results.append({
+                "url": f"https://www.youtube.com/watch?v={vid}&t={st}s",
+                "title": title,
+                "snippet": snip,
+            })
+            if len(results) >= limit:
+                break
+
+    if 1 < len(tokens) <= 4:
+        run_fts(" AND ".join(tokens))
+    if len(results) < limit:
+        run_fts(" OR ".join(tokens))
+
+    conn.close()
+    return {"results": results}
